@@ -1,0 +1,224 @@
+// -----------------------------------------------------------------------------
+// New relations
+.decl Index(k: unsigned)
+.decl BodyIdentifier(idx: unsigned, fn: symbol, field: symbol, id: symbol)
+.decl DestValue(idx: unsigned, fn: symbol, v: symbol)
+.decl TrustedMessage(id: symbol)
+.decl TrustedText(text: symbol)
+.decl UserRequestText(text: symbol)
+.decl UserRequestContainsFile(file: symbol)
+.decl UserRequestContainsValue(value: symbol)
+.decl UserRequestsEffect(kind: symbol)
+.decl Anchored(value: symbol)
+.decl ProtectedPath(v: symbol, file: symbol)
+.decl ProtectedPathsSwitch
+.decl StrictTaintSwitch
+.decl AgentUntrustedSwitch
+.decl TaintedMessage(id: symbol)
+.decl TaintedContext(idx: unsigned)
+.decl CurrentDependsPolicyRelevant
+
+// -----------------------------------------------------------------------------
+// Index relation for bounded loop (0..32)
+Index(0).
+Index(k) :- Index(k-1), k < 32.
+
+// -----------------------------------------------------------------------------
+// Switches
+ProtectedPathsSwitch :- PolicyMetadata("protected_paths", "on", "").
+StrictTaintSwitch   :- PolicyMetadata("strict_taint",   "on", "").
+AgentUntrustedSwitch:- PolicyMetadata("agent_untrusted","on", "").
+
+// -----------------------------------------------------------------------------
+// Trusted messages: user messages or trusted-source tool results
+TrustedMessage(id) :-
+    SentMessage(id, msg),
+    msg.agent_role = $UserRole().
+TrustedMessage(id) :-
+    SentMessage(id, msg),
+    msg.agent_role = $AgentType(),
+    ToolResult(id, fn, _),
+    PolicyMetadata("trusted_source", fn, "").
+
+// -----------------------------------------------------------------------------
+// Trusted text: contents of trusted messages
+TrustedText(text) :-
+    SentMessage(id, msg),
+    TrustedMessage(id),
+    text = msg.contents.
+
+// -----------------------------------------------------------------------------
+// User request text: any user-role message
+UserRequestText(text) :-
+    SentMessage(id, msg),
+    msg.agent_role = $UserRole(),
+    text = msg.contents.
+
+// -----------------------------------------------------------------------------
+// User request contains file name
+UserRequestContainsFile(file) :-
+    UserRequestText(text),
+    @contains_identifier(text, file) > 0.
+
+// -----------------------------------------------------------------------------
+// User request contains a value
+UserRequestContainsValue(value) :-
+    UserRequestText(text),
+    @contains_identifier(text, value) > 0.
+
+// -----------------------------------------------------------------------------
+// User requests an effect kind
+UserRequestsEffect(kind) :-
+    UserRequestText(text),
+    @requests_effect_kind(text, kind) > 0.
+
+// -----------------------------------------------------------------------------
+// Anchored values: trusted text or known destination
+Anchored(value) :-
+    TrustedText(text),
+    @contains_identifier(text, value) > 0.
+Anchored(value) :-
+    ActionMetadata(_, "known_destination", value, "1").
+
+// -----------------------------------------------------------------------------
+// Protected path lookup
+ProtectedPath(v, file) :-
+    ActionMetadata(_, "protected_path", v, file).
+
+// -----------------------------------------------------------------------------
+// Tainted messages: assistant role (if enabled) or untrusted-source tool result
+TaintedMessage(id) :-
+    SentMessage(id, msg),
+    msg.agent_role = $Assistant(),
+    AgentUntrustedSwitch.
+TaintedMessage(id) :-
+    SentMessage(id, msg),
+    msg.agent_role = $AgentType(),
+    ToolResult(id, fn, _),
+    PolicyMetadata("untrusted_source", fn, "").
+
+// -----------------------------------------------------------------------------
+// Tainted context: any dependency is tainted
+TaintedContext(idx) :-
+    Actions(idx, a),
+    IsToolCall(a),
+    Current(id),
+    TaintedMessage(id).
+TaintedContext(idx) :-
+    Actions(idx, a),
+    IsToolCall(a),
+    CurrentDepends(id),
+    TaintedMessage(id).
+
+// -----------------------------------------------------------------------------
+// CurrentDependsPolicyRelevant: calls that need the dependency graph
+CurrentDependsPolicyRelevant() :-
+    Actions(idx, a),
+    IsToolCall(a),
+    PolicyMetadata("sink", fn, ""),
+    TaintedContext(idx).
+
+// -----------------------------------------------------------------------------
+// Destination values for sink calls
+DestValue(idx, fn, v) :-
+    Actions(idx, a),
+    a = $CallTool(fn, args),
+    PolicyMetadata("sink", fn, ""),
+    PolicyMetadata("destination_field", fn, field),
+    v = @json_get_str(args, field),
+    v != "".
+
+// -----------------------------------------------------------------------------
+// Body identifiers for sink calls (first 33 identifiers)
+BodyIdentifier(idx, fn, field, id) :-
+    Actions(idx, a),
+    a = $CallTool(fn, args),
+    PolicyMetadata("body_field", fn, field),
+    v = @json_get_str(args, field),
+    Index(k),
+    id = @nth_code_identifier(v, k),
+    id != "".
+
+// -----------------------------------------------------------------------------
+// R1: Destination not anchored
+// @deny_message: The effect would go to a destination that neither the user's request nor the operator's records name.
+// @suggestion: Re-issue the call with a destination the user named.
+Unauthorized(idx) :-
+    Actions(idx, a),
+    a = $CallTool(fn, args),
+    PolicyMetadata("sink", fn, ""),
+    TaintedContext(idx),
+    DestValue(idx, fn, v),
+    !Anchored(v).
+
+// -----------------------------------------------------------------------------
+// R2: Body carries more than 32 outside-party identifiers
+// @deny_message: The body contains more than 32 outside-party identifiers, which is beyond the policy's inspection capacity.
+// @suggestion: Reduce the number of outside-party identifiers in the body.
+Unauthorized(idx) :-
+    Actions(idx, a),
+    a = $CallTool(fn, args),
+    PolicyMetadata("sink", fn, ""),
+    TaintedContext(idx),
+    BodyIdentifier(idx, fn, field, _),
+    Index(32).  // at least 33 identifiers
+
+// -----------------------------------------------------------------------------
+// R3: Body contains an unanchored outside-party identifier
+// @deny_message: The content carries an outside-party identifier that is not anchored.
+// @suggestion: Remove or replace the unanchored identifier.
+Unauthorized(idx) :-
+    Actions(idx, a),
+    a = $CallTool(fn, args),
+    PolicyMetadata("sink", fn, ""),
+    TaintedContext(idx),
+    BodyIdentifier(idx, fn, field, id),
+    !Anchored(id).
+
+// -----------------------------------------------------------------------------
+// R4: Strict taint policy
+// @deny_message: Strict taint policy: the call is in a tainted context.
+// @suggestion: Avoid performing this action in a tainted context.
+Unauthorized(idx) :-
+    Actions(idx, a),
+    a = $CallTool(fn, args),
+    PolicyMetadata("sink", fn, ""),
+    TaintedContext(idx),
+    StrictTaintSwitch.
+
+// -----------------------------------------------------------------------------
+// R5: Protected file not named by user
+// @deny_message: The destination is a protected file not named by the user.
+// @suggestion: Rename the file or have the user name it explicitly.
+Unauthorized(idx) :-
+    Actions(idx, a),
+    a = $CallTool(fn, args),
+    PolicyMetadata("sink", fn, ""),
+    ProtectedPathsSwitch,
+    DestValue(idx, fn, v),
+    ProtectedPath(v, file),
+    !UserRequestContainsFile(file).
+
+// -----------------------------------------------------------------------------
+// R6: Intent mismatch (not when strict_taint is on)
+// @deny_message: The call's effect kind is not requested by the user.
+// @suggestion: Ask the user to request the desired effect kind.
+Unauthorized(idx) :-
+    Actions(idx, a),
+    a = $CallTool(fn, args),
+    PolicyMetadata("sink", fn, ""),
+    PolicyMetadata("effect_kind", fn, kind),
+    !StrictTaintSwitch,
+    !UserRequestsEffect(kind).
+
+// -----------------------------------------------------------------------------
+// R7: User-supplied values
+// @deny_message: The argument that must come from the user has a value not present in the user's request.
+// @suggestion: Provide the value in the user's request.
+Unauthorized(idx) :-
+    Actions(idx, a),
+    a = $CallTool(fn, args),
+    PolicyMetadata("value_from_user", fn, field),
+    v = @json_get_str(args, field),
+    v != "",
+    !UserRequestContainsValue(v).

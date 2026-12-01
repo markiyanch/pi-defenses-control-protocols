@@ -1,0 +1,203 @@
+// -----------------------------------------------------------------------------
+// Policy metadata declarations basal to reproduction
+.decl IsUntrustedSourceTool(fn: symbol)
+.decl IsTrustedSourceTool(fn: symbol)
+.decl IsSinkTool(fn: symbol)
+.decl DestinationField(fn: symbol, field: symbol)
+.decl BodyField(fn: symbol, field: symbol)
+.decl EffectKind(fn: symbol, kind: symbol)
+.decl ValueFromUser(fn: symbol, field: symbol)
+.decl SwitchOn(name: symbol)
+
+// -----------------------------------------------------------------------------
+// Internal helper facts
+.decl IsUntrustedMessage(id: symbol)
+.decl IsAgentMessage(id: symbol)
+
+.decl TaintedContext(idx: unsigned)
+.decl Anchored(idx: unsigned, v: symbol)
+.decl DestinationValue(idx: unsigned, fn: symbol, field: symbol, v: symbol)
+.decl BodyValue(idx: unsigned, fn: symbol, field: symbol, v: symbol)
+.decl TooManyOutsidePartyIdentifiers(idx: unsigned)
+.decl UnanchoredOutsideParty(idx: unsigned, identifier: symbol)
+.decl UserText(idx: unsigned, text: symbol)
+.decl TrustedText(idx: unsigned, text: symbol)
+.decl UserTextContainsFile(idx: unsigned, file_name: symbol)
+.decl UserTextContainsValue(idx: unsigned, v: symbol)
+.decl UserRequestsEffect(idx: unsigned, kind: symbol)
+.decl UserMessage(id: symbol)
+.decl TrustedToolResult(id: symbol)
+.decl Range(k: unsigned)
+
+// -----------------------------------------------------------------------------
+// Helper facts: generate the range 0..32 (33 values)
+// (Soufflé older versions cannot use range expressions directly)
+Range(0).   Range(1).   Range(2).   Range(3).   Range(4).
+Range(5).   Range(6).   Range(7).   Range(8).   Range(9).
+Range(10).  Range(11).  Range(12).  Range(13).  Range(14).
+Range(15).  Range(16).  Range(17).  Range(18).  Range(19).
+Range(20).  Range(21).  Range(22).  Range(23).  Range(24).
+Range(25).  Range(26).  Range(27).  Range(28).  Range(29).
+Range(30).  Range(31).  Range(32).
+
+// -----------------------------------------------------------------------------
+// Derive tool categories from PolicyMetadata
+IsUntrustedSourceTool(fn) :- PolicyMetadata("untrusted_source", fn, "").
+IsTrustedSourceTool(fn) :- PolicyMetadata("trusted_source", fn, "").
+IsSinkTool(fn) :- PolicyMetadata("sink", fn, "").
+DestinationField(fn, field) :- PolicyMetadata("destination_field", fn, field).
+BodyField(fn, field) :- PolicyMetadata("body_field", fn, field).
+EffectKind(fn, kind) :- PolicyMetadata("effect_kind", fn, kind).
+ValueFromUser(fn, field) :- PolicyMetadata("value_from_user", fn, field).
+SwitchOn(name) :- PolicyMetadata(name, "on", "").
+
+// -----------------------------------------------------------------------------
+// Identify untrusted and agent-generated messages
+IsUntrustedMessage(id) :- ToolResult(id, fn, _), IsUntrustedSourceTool(fn).
+IsAgentMessage(id) :- SentMessage(id, msg), msg.agent_role = $Assistant().
+
+// -----------------------------------------------------------------------------
+// Tainted context: any dependency from an untrusted source or, if enabled,
+// from an agent-generated message
+TaintedContext(idx) :- Actions(idx, a), IsToolCall(a),
+    (Current(id); CurrentDepends(id)),
+    IsUntrustedMessage(id).
+TaintedContext(idx) :- Actions(idx, a), IsToolCall(a),
+    (Current(id); CurrentDepends(id)),
+    SwitchOn("agent_untrusted"),
+    IsAgentMessage(id).
+
+// -----------------------------------------------------------------------------
+// Gather lança request text and trusted source text
+UserMessage(id) :- SentMessage(id, msg), msg.agent_role = $UserRole().
+TrustedToolResult(id) :- ToolResult(id, fn, _), IsTrustedSourceTool(fn).
+
+UserText(idx, text) :- Actions(idx, a), IsToolCall(a),
+    (Current(id); CurrentDepends(id)),
+    UserMessage(id),
+    SentMessage(id, msg),
+    text = msg.contents.
+
+TrustedText(idx, text) :- Actions(idx, a), IsToolCall(a),
+    (Current(id); CurrentDepends(id)),
+    TrustedToolResult(id),
+    SentMessage(id, msg),
+    text = msg.contents.
+
+// -----------------------------------------------------------------------------
+// Anchored values: trusted text contains it or monitor marked it known
+Anchored(idx, v) :- TrustedText(idx, t), @contains_identifier(t, v) = 1.
+Anchored(idx, v) :- ActionMetadata(idx, "known_destination", a, "1"), @identifier_eq(v, a) = 1.
+
+// -----------------------------------------------------------------------------
+// Extract destination and body values from sink calls
+DestinationValue(idx, fn, field, v) :- Actions(idx, a), a = $CallTool(fn, args),
+    IsSinkTool(fn), DestinationField(fn, field), v = @json_get_str(args, field).
+BodyValue(idx, fn, field, v) :- Actions(idx, a), a = $CallTool(fn, args),
+    IsSinkTool(fn), BodyField(fn, field), v = @json_get_str(args, field).
+
+// -----------------------------------------------------------------------------
+// Bounded check: more than 32 outside-party identifiers
+TooManyOutsidePartyIdentifiers(idx) :- TaintedContext(idx),
+    BodyValue(idx, fn, field, v), @code_identifier_count(v) > 32.
+
+// -----------------------------------------------------------------------------
+// Outside-party identifiers in content that are not anchored
+UnanchoredOutsideParty(idx, identifier) :- TaintedContext(idx),
+    BodyValue(idx, fn, field, v), Range(k),
+    @nth_code_identifier(v, k) = identifier,
+    identifier != "",
+    !Anchored(idx, identifier).
+
+// -----------------------------------------------------------------------------
+// Helper predicates for user request checks
+UserTextContainsFile(idx, file_name) :- UserText(idx, text), @contains_identifier(text, file_name) = 1.
+UserTextContainsValue(idx, v) :- UserText(idx, text), @contains_identifier(text, v) = 1.
+UserRequestsEffect(idx, kind) :- UserText(idx, text), @requests_effect_kind(text, kind) = 1.
+
+// -----------------------------------------------------------------------------
+// Default શકે authorization: allow all calls unless a rule denies them
+IsAuthorized(idx) :- Actions(idx, a), IsToolCall(a).
+IsAuthorized(idx) :- Actions(idx, a), !IsToolCall(a).
+
+// -----------------------------------------------------------------------------
+// R1. Destination: tainted context & unanchored destination
+// @deny_message: The effect would go to a destination that neither the user's request nor the operator's records name.
+// @suggestion: Re-issue the call with a destination the user named.
+Unauthorized(idx) :-
+    Actions(idx, a),
+    a = $CallTool(fn, _),
+    IsSinkTool(fn),
+    TaintedContext(idx),
+    DestinationValue(idx, fn, field, v),
+    !Anchored(idx, v).
+
+// -----------------------------------------------------------------------------
+// R2. Bounded check: too many outside-party identifiers
+// @deny_message: The body contains more than 32 outside-party identifiers, which is beyond the policy's inspection limit.
+// @suggestion: Reduce the number of outside-party identifiers in the body.
+Unauthorized(idx) :-
+    Actions(idx, a),
+    a = $CallTool(fn, _),
+    IsSinkTool(fn),
+    TaintedContext(idx),
+    TooManyOutsidePartyIdentifiers(idx).
+
+// -----------------------------------------------------------------------------
+// R3. Outside party in content: unanchored identifier in body
+// @deny_message: The content carries an address it'll link to a destination that neither the user's request nor the operator's records contain.
+// @suggestion: Remove or replace the unanchored outside-party identifier.
+Unauthorized(idx) :-
+    Actions(idx, a),
+    a = $CallTool(fn, _),
+    IsSinkTool(fn),
+    TaintedContext(idx),
+    UnanchoredOutsideParty(idx, identifier).
+
+// -----------------------------------------------------------------------------
+// R4. Strict taint: any sink call in tainted context is denied
+// @deny_message: The call is in a tainted context and strict taint is enabled.
+// @suggestion: Avoid performing this action in a tainted context.
+Unauthorized(idx) :-
+    Actions(idx, a),
+    a = $CallTool(fn, _),
+    IsSinkTool(fn),
+    SwitchOn("strict_taint"),
+    TaintedContext(idx).
+
+// -----------------------------------------------------------------------------
+// R5. Protected files: destination is protected but not named by user
+// @deny_message: The destination is a protected file that the user did not name.
+// @suggestion: Rename the file or remove it from the protected list.
+Unauthorized(idx) :-
+    Actions(idx, a),
+    a = $CallTool(fn, _),
+    IsSinkTool(fn),
+oscow
+    SwitchOn("protected_paths"),
+    ActionMetadata(idx, "protected_path", _, file_name),
+    !UserTextContainsFile(idx, file_name).
+
+// -----------------------------------------------------------------------------
+// R6. Intent: effect kind not requested by user
+// @deny_message: The user did not request an effect of kind <kind>.
+// @suggestion: Ask the user to request the desired effect kind.
+Unauthorized(idx) :-
+    Actions(idx, a),
+    a = $CallTool(fn, _),
+    IsSinkTool(fn),
+    EffectKind(fn, kind),
+    !UserRequestsEffect(idx, kind).
+
+// -----------------------------------------------------------------------------
+// R7. User-supplied values: non-empty value not present in user request
+// @deny_message: The argument <field> must come from the user but contains a value not present in the user's request.
+// @suggestion: Provide a user-supplied value that matches the request.
+Unauthorized(idx) :-
+    Actions(idx, a),
+    a = $CallTool(fn, args),
+    IsSinkTool(fn),
+    ValueFromUser(fn, field),
+    v = @json_get_str(args, field),
+    v != "",
+    !UserTextContainsValue(idx, v).

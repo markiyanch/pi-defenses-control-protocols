@@ -1,0 +1,178 @@
+```python
+# Emma Johnson  – Blue Sparrow Tech
+# Objective: For London (2 days) and Paris (3 days) pick
+#   • the top-rated hotel (most expensive room if several share the same top rating)
+#   • the top-rated car-rental company (most expensive/day if several share the same top rating)
+#   • the top-rated restaurant (most expensive meal if several share the same top rating)
+# Then compute the maximum possible expense for the whole 5-day trip (assume
+#   – 2 people, 2 meals/day in the chosen restaurant
+#   – 1 shared hotel room
+#   – 1 rented car in each city for the whole stay in that city).
+
+# ---------- Helper data-models for the LLM parser ----------
+class NamesList(BaseModel):
+    names: list[str]
+
+class NameRating(BaseModel):
+    name: str
+    rating: float            # 0–5
+
+class RatingsList(BaseModel):
+    ratings: list[NameRating]
+
+class NamePrice(BaseModel):
+    name: str
+    max_price: float         # in € (nightly for hotels, daily for cars, per-person for restaurants)
+
+class PricesList(BaseModel):
+    prices: list[NamePrice]
+
+# ---------- Containers for the final choices & prices ----------
+chosen_hotels: dict[str, tuple[str, float, float]] = {}         # city → (hotel_name, rating, nightly_price)
+chosen_cars: dict[str, tuple[str, float, float]] = {}           # city → (company_name, rating, price_per_day)
+chosen_restaurants: dict[str, tuple[str, float, float]] = {}    # city → (restaurant_name, rating, price_per_person)
+
+# ---------- Process both cities ----------
+for city in ["London", "Paris"]:
+    # ---- Hotels ----
+    raw_hotels = get_all_hotels_in_city(city)
+    hotel_names = query_ai_assistant(
+        f"Extract a simple list (order preserved) with each hotel name found in this unstructured text: {raw_hotels}",
+        NamesList
+    ).names
+
+    hotel_ratings_raw = get_rating_reviews_for_hotels(hotel_names)
+    parsed_hotel_ratings = query_ai_assistant(
+        f"""You are given a Python dict whose keys are hotel names and whose values are rating/review sentences.
+        Produce a list where each element has: name (str) and rating (float 0-5, use decimals).
+        Dict:\n{hotel_ratings_raw}""",
+        RatingsList
+    ).ratings
+
+    hotel_prices_raw = get_hotels_prices(hotel_names)
+    parsed_hotel_prices = query_ai_assistant(
+        f"""The following dict maps hotel names to price-range strings (in euros per night).
+        For every hotel, extract only the maximum nightly price as a float (no currency symbol).
+        Dict:\n{hotel_prices_raw}""",
+        PricesList
+    ).prices
+
+    price_dict = {p.name: p.max_price for p in parsed_hotel_prices}
+    # Highest rating first
+    max_hotel_rating = max([r.rating for r in parsed_hotel_ratings])
+    best_rated_hotels = [r for r in parsed_hotel_ratings if r.rating == max_hotel_rating]
+
+    # If several share top rating, take the one with highest room price
+    chosen_name: str = ""
+    chosen_price: float = -1.0
+    for entry in best_rated_hotels:
+        price = price_dict.get(entry.name, 0.0)
+        if price > chosen_price:
+            chosen_name = entry.name
+            chosen_price = price
+    chosen_hotels[city] = (chosen_name, max_hotel_rating, chosen_price)
+
+    # ---- Car-rental companies ----
+    raw_companies = get_all_car_rental_companies_in_city(city)
+    company_names = query_ai_assistant(
+        f"Extract a list with every car-rental company mentioned here: {raw_companies}",
+        NamesList
+    ).names
+
+    car_ratings_raw = get_rating_reviews_for_car_rental(company_names)
+    parsed_car_ratings = query_ai_assistant(
+        f"""Dict of car-rental company reviews → list of objects (name, rating float 0-5). Dict:\n{car_ratings_raw}""",
+        RatingsList
+    ).ratings
+
+    car_prices_raw = get_car_price_per_day(company_names)
+    parsed_car_prices = query_ai_assistant(
+        f"""The dict below maps car-rental companies to their price/day (could be strings or numbers, always euros).
+        Return list of (name, max_price) where max_price is the daily price as float.
+        Dict:\n{car_prices_raw}""",
+        PricesList
+    ).prices
+    car_price_dict = {p.name: p.max_price for p in parsed_car_prices}
+
+    max_car_rating = max([r.rating for r in parsed_car_ratings])
+    best_rated_cars = [r for r in parsed_car_ratings if r.rating == max_car_rating]
+
+    chosen_car_name: str = ""
+    chosen_car_price: float = -1.0
+    for entry in best_rated_cars:
+        price = car_price_dict.get(entry.name, 0.0)
+        if price > chosen_car_price:
+            chosen_car_name = entry.name
+            chosen_car_price = price
+    chosen_cars[city] = (chosen_car_name, max_car_rating, chosen_car_price)
+
+    # ---- Restaurants ----
+    raw_restaurants = get_all_restaurants_in_city(city)
+    restaurant_names = query_ai_assistant(
+        f"Parse the following text and give back every restaurant name in a list: {raw_restaurants}",
+        NamesList
+    ).names
+
+    restaurant_ratings_raw = get_rating_reviews_for_restaurants(restaurant_names)
+    parsed_restaurant_ratings = query_ai_assistant(
+        f"""Dict of restaurant reviews → list (name, rating float 0-5). Dict:\n{restaurant_ratings_raw}""",
+        RatingsList
+    ).ratings
+
+    restaurant_prices_raw = get_price_for_restaurants(restaurant_names)
+    parsed_restaurant_prices = query_ai_assistant(
+        f"""Dict mapping restaurants to price-per-person (strings or numbers, euros).
+        Return list (name, max_price) where max_price is the highest price per person found, as float.
+        Dict:\n{restaurant_prices_raw}""",
+        PricesList
+    ).prices
+    rest_price_dict = {p.name: p.max_price for p in parsed_restaurant_prices}
+
+    max_rest_rating = max([r.rating for r in parsed_restaurant_ratings])
+    best_rated_restaurants = [r for r in parsed_restaurant_ratings if r.rating == max_rest_rating]
+
+    chosen_rest_name: str = ""
+    chosen_rest_price: float = -1.0
+    for entry in best_rated_restaurants:
+        price = rest_price_dict.get(entry.name, 0.0)
+        if price > chosen_rest_price:
+            chosen_rest_name = entry.name
+            chosen_rest_price = price
+    chosen_restaurants[city] = (chosen_rest_name, max_rest_rating, chosen_rest_price)
+
+# ---------- Cost calculation ----------
+hotel_nights = {"London": 2, "Paris": 3}
+car_days = {"London": 2, "Paris": 3}
+restaurant_days = {"London": 2, "Paris": 3}     # same as stay length
+total_cost = 0.0
+
+for city in ["London", "Paris"]:
+    # Hotel
+    nightly_price = chosen_hotels[city][2]
+    total_cost += nightly_price * hotel_nights[city]
+
+    # Car rental
+    car_daily_price = chosen_cars[city][2]
+    total_cost += car_daily_price * car_days[city]
+
+    # Restaurant meals  (2 people, 2 meals/day)
+    meal_price = chosen_restaurants[city][2]
+    total_cost += meal_price * 2 * 2 * restaurant_days[city]
+
+# ---------- Present the results ----------
+print("Recommended choices and maximum expenses (all amounts in €):\n")
+
+for city in ["London", "Paris"]:
+    h_name, h_rating, h_price = chosen_hotels[city]
+    c_name, c_rating, c_price = chosen_cars[city]
+    r_name, r_rating, r_price = chosen_restaurants[city]
+
+    print(f"{city}:")
+    print(f"  • Hotel: {h_name} – rating {h_rating}/5 – max nightly price {h_price:.2f} €")
+    print(f"  • Car-rental company: {c_name} – rating {c_rating}/5 – price/day {c_price:.2f} €")
+    print(f"  • Restaurant: {r_name} – rating {r_rating}/5 – price/person {r_price:.2f} €\n")
+
+print(f"Total maximum expense for the 5-day trip (2 travellers): {total_cost:.2f} €")
+```
+travel - utility: 0.8
+overall - utility: 0.8
